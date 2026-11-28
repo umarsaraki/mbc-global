@@ -1,0 +1,17 @@
+name = "mbc-global"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mbc-global"
+database_id = "fa28df18-8cd3-4433-807f-cc4d91d55928"
+
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "mbc-global-files"
