@@ -38,6 +38,7 @@ footer{padding:20px;text-align:center;color:#64748b;font-size:13px}
 .bn a{font-size:13px;padding:8px 4px 10px;line-height:1.3}.bn a b{display:block;font-size:26px;font-weight:400}.bn .cc{position:absolute;left:55%;top:4px;margin:0}
 #side details a{font-size:16px;padding:13px 10px 13px 26px}#side details>summary{font-size:13px;padding:15px 10px}#side summary.s2{font-size:16px;padding:13px 10px 13px 26px}#side a.s3{padding-left:42px}
 @media(min-width:900px){body{display:block;overflow:auto;height:auto}#sc{overflow:visible}}
+html,body{overflow-x:hidden;max-width:100vw}#top>*{min-width:0}
 </style></head><body>
 <nav id="side"></nav>
 <header id="top"><button class="ham" onclick="side_.classList.toggle('open')" aria-label="Menu">☰</button><form onsubmit="location.hash='/products?q='+encodeURIComponent(this.q.value);return false"><input name="q" placeholder="Search for products..."><button class="s">🔍</button></form><a class="lg" href="#/profile" id="lg">Login / Register</a></header>
@@ -45,7 +46,7 @@ footer{padding:20px;text-align:center;color:#64748b;font-size:13px}
 <div class="bn"><a href="#/" data-k="h"><b>🏠</b>Home</a><a href="#/cart" data-k="c"><b>🛒</b><i class="cc"></i>Cart</a><a href="#/profile" data-k="p"><b>👤</b>Profile</a></div><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s),side_=$('#side'),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
-const api=async(p,o={})=>{const fd=o.body instanceof FormData,r=await fetch('/api'+p,{...o,headers:{'x-req':'1',...(o.body&&!fd?{'content-type':'application/json'}:{})},body:o.body&&!fd?JSON.stringify(o.body):o.body});const d=await r.json().catch(()=>({}));if(r.status==503&&!o.r){await new Promise(z=>setTimeout(z,1500));return api(p,{...o,r:1})}if(!r.ok)throw new Error(d.error||'Error');return d};
+const api=async(p,o={})=>{const fd=o.body instanceof FormData,r=await fetch('/api'+p,{...o,headers:{'x-req':'1',...(o.body&&!fd?{'content-type':'application/json'}:{})},body:o.body&&!fd?JSON.stringify(o.body):o.body});const d=await r.json().catch(()=>({}));if(r.status==503&&!o.r){await new Promise(z=>setTimeout(z,1500));return api(p,{...o,r:1})}if(!r.ok)throw new Error((d.error||'Error')+(d.hint?' ('+d.hint+')':''));return d};
 let U=null,CATS=[],P={},C={};try{C=JSON.parse(localStorage.cart||'{}')}catch(e){}
 const money=(n,c='NGN')=>new Intl.NumberFormat('en',{style:'currency',currency:c}).format(n);
 const save=()=>{try{localStorage.cart=JSON.stringify(C)}catch(e){}const n=Object.values(C).reduce((a,i)=>a+i.q,0);document.querySelectorAll('.cc').forEach(e=>{e.textContent=n;e.style.display=n?'':'none'})};
