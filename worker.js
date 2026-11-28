@@ -39,7 +39,11 @@ update categories set sort=40 where id=7 and sort=100;
 update categories set sort=50 where id=3 and sort=100;
 update categories set sort=60 where id=1 and sort=100;
 insert or ignore into categories(id,name,slug,sort) values(15,'Coins','coins',15);
-insert or ignore into settings(key,value) values('payment_mode','manual'),('whatsapp','')`;
+insert or ignore into settings(key,value) values('payment_mode','manual'),('whatsapp','');
+create table if not exists apps(id integer primary key,name text not null,image text,description text,active integer default 1,sort integer default 100);
+alter table products add column app_id integer;
+alter table products add column coins integer;
+alter table messages add column from_admin integer default 0`;
 const STK=`update products set stock=stock-(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id),sold=sold+(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id) where id in (select product_id from order_items where order_id=?1)`;
 const J=(d,s=200,h={})=>new Response(JSON.stringify(d),{status:s,headers:{'content-type':'application/json',...h}});
 const enc=new TextEncoder(),hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -60,7 +64,7 @@ async function settle(env,id){
   if(ok&&o.status=='pending'){s.push(env.DB.prepare(`update orders set status='paid' where id=?`).bind(o.id),env.DB.prepare(`update products set stock=stock-(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id),sold=sold+(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id) where id in (select product_id from order_items where order_id=?1)`).bind(o.id))}
   await env.DB.batch(s);return ok?1:0}
 const ITYPES=['import-export','wholesale','sourcing','procurement','supply','logistics','partnerships','branding','industrial','digital','contact'];
-const T=['inquiries','users','order_items','wishlists','products','categories','orders','payments','vendors','banners','settings','messages','notifications','audit_logs'];
+const T=['apps','inquiries','users','order_items','wishlists','products','categories','orders','payments','vendors','banners','settings','messages','notifications','audit_logs'];
 async function init(env,mo){if(!mo)await env.DB.batch(SCHEMA.split(';\n').map(s=>env.DB.prepare(s)));for(const s of MIG.split(';\n')){try{await env.DB.prepare(s).run()}catch(e){}}}
 export default{async fetch(req,env){
  const u=new URL(req.url),p=u.pathname,M=req.method;
@@ -73,11 +77,15 @@ export default{async fetch(req,env){
  if(p=='/api/me')return J({user:await me(req,env)});
  if(p=='/api/categories')return J((await env.DB.prepare('select * from categories order by sort,id').all()).results);
  if(p=='/api/banners')return J((await env.DB.prepare('select id,title,image,link from banners where active=1 order by id desc limit 8').all()).results);
+ if(p=='/api/apps')return J((await env.DB.prepare('select id,name,image,description from apps where active=1 order by sort,id').all()).results);
+ const am=p.match(/^\/api\/apps\/(\d+)$/);if(am){const r=await env.DB.prepare('select id,name,image,description from apps where id=? and active=1').bind(am[1]).first();return r?J(r):J({error:'Not found'},404)}
+ if(p=='/api/config'){const r=await env.DB.prepare(`select value from settings where key='payment_mode'`).first();return J({mode:r&&r.value=='auto'?'auto':'manual'})}
  if(p=='/api/products'){const q=u.searchParams,w=[`status='published'`],a=[];
   if(q.get('q')){w.push('(name like ? or description like ?)');a.push('%'+q.get('q')+'%','%'+q.get('q')+'%')}
   if(q.get('cat')){w.push('category_id=?');a.push(q.get('cat'))}
   if(q.get('f'))w.push('featured=1');
-  const rnd=q.get('sort')=='random',o=rnd?'(id*7919+?)%10007':({new:'id desc',low:'price asc',high:'price desc',best:'sold desc'}[q.get('sort')]||'id desc');
+  if(q.get('app')){w.push('app_id=?');a.push(q.get('app'))}
+  const rnd=q.get('sort')=='random',o=rnd?'(id*7919+?)%10007':({new:'id desc',low:'price asc',high:'price desc',best:'sold desc',coins:'coins asc,price asc'}[q.get('sort')]||'id desc');
   return J((await env.DB.prepare(`select * from products where ${w.join(' and ')} order by ${o} limit 24 offset ?`).bind(...a,...(rnd?[(+q.get('seed')||0)|0]:[]),Math.max(0,+q.get('page')||0)*24).all()).results)}
  let m=p.match(/^\/api\/products\/(\d+)$/);
  if(m){const r=await env.DB.prepare(`select * from products where id=? and status='published'`).bind(m[1]).first();return r?J(r):J({error:'Not found'},404)}
@@ -100,6 +108,10 @@ export default{async fetch(req,env){
   if(!user||user.role!='admin')return J({error:'Forbidden'},403);
   if(p=='/api/admin/stats')return J(await env.DB.prepare(`select (select count(*) from users) users,(select count(*) from products) products,(select count(*) from orders) orders,(select coalesce(sum(amount),0) from payments where status='successful') revenue`).first());
   if(p=='/api/admin/upload'){const f=(await req.formData()).get('file');if(!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>3e6)return J({error:'Image only, max 3MB'},400);const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});return J({url:'/img/'+k})}
+  m=p.match(/^\/api\/admin\/chat(?:\/(\d+))?$/);
+  if(m){if(!m[1])return J((await env.DB.prepare(`select m.user_id,u.name,u.email,m.body,m.created_at,m.from_admin from messages m join users u on u.id=m.user_id where m.id in (select max(id) from messages where subject='chat' group by user_id) order by m.id desc limit 100`).all()).results);
+   if(M=='POST'){const b=await req.json(),t=String(b.body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);await env.DB.prepare(`insert into messages(user_id,subject,body,created_at,from_admin) values(?,'chat',?,?,1)`).bind(m[1],t,Date.now()).run();return J({ok:1})}
+   return J({user:await env.DB.prepare('select name,email from users where id=?').bind(m[1]).first(),rows:(await env.DB.prepare(`select id,body,from_admin,created_at from messages where user_id=? and subject='chat' order by id limit 200`).bind(m[1]).all()).results})}
   m=p.match(/^\/api\/admin\/(\w+)(?:\/(\d+))?$/);if(!m||!T.includes(m[1]))return J({error:'Not found'},404);
   const t=m[1],cols=(await env.DB.prepare(`pragma table_info(${t})`).all()).results.map(c=>c.name).filter(c=>!c.endsWith('_hash'));
   if(M=='GET')return J({cols,rows:(await env.DB.prepare(`select ${cols.join()} from ${t} order by id desc limit 200`).all()).results});
@@ -118,12 +130,14 @@ export default{async fetch(req,env){
   if((b.new||'').length<8)return J({error:'New password must be 8+ characters'},400);
   await env.DB.prepare('update users set pass_hash=? where id=?').bind(await hash(b.new),user.id).run();
   await env.DB.prepare('delete from sessions where user_id=? and token_hash!=?').bind(user.id,await sha(tok(req))).run();return J({ok:1})}
+ if(p=='/api/chat'){if(M=='POST'){const b=await req.json(),t=String(b.body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);await env.DB.prepare(`insert into messages(user_id,subject,body,created_at,from_admin) values(?,'chat',?,?,0)`).bind(user.id,t,Date.now()).run();return J({ok:1})}
+  return J((await env.DB.prepare(`select id,body,from_admin,created_at from messages where user_id=? and subject='chat' order by id limit 200`).bind(user.id).all()).results)}
  m=p.match(/^\/api\/my\/(messages|notifications|payments|wishlist)$/);
  if(m){const w=m[1];
   if(w=='wishlist'&&M=='POST'){const b=await req.json(),r=await env.DB.prepare('delete from wishlists where user_id=? and product_id=?').bind(user.id,+b.id).run();if(!r.meta.changes)await env.DB.prepare('insert or ignore into wishlists(user_id,product_id) values(?,?)').bind(user.id,+b.id).run();return J({ok:1})}
   const q={messages:'select subject,body,created_at from messages where user_id=? order by id desc limit 50',notifications:'select title,body,created_at from notifications where user_id=? order by id desc limit 50',payments:'select p.tx_ref,p.amount,p.currency,p.status,p.created_at from payments p join orders o on o.id=p.order_id where o.user_id=? order by p.id desc limit 50',wishlist:`select pr.* from wishlists w join products pr on pr.id=w.product_id where w.user_id=? and pr.status='published' order by w.id desc`}[w];
   return J((await env.DB.prepare(q).bind(user.id).all()).results)}
- if(p=='/api/orders'&&M=='GET')return J((await env.DB.prepare('select id,total,currency,status,created_at from orders where user_id=? order by id desc limit 50').bind(user.id).all()).results);
+ if(p=='/api/orders'&&M=='GET')return J((await env.DB.prepare('select id,total,currency,status,method,created_at,(select group_concat(name||\' x\'||qty,\', \') from order_items where order_id=orders.id) items from orders where user_id=? order by id desc limit 50').bind(user.id).all()).results);
  if(p=='/api/orders'&&M=='POST'){const b=await req.json(),items=Array.isArray(b.items)?b.items.slice(0,50):[],addr=String(b.address||'').trim().slice(0,500);
   if(!items.length||!addr)return J({error:'Cart and address required'},400);
   const ids=items.map(i=>+i.id),rows=(await env.DB.prepare(`select * from products where status='published' and id in (${ids.map(()=>'?').join()})`).bind(...ids).all()).results,G={};
@@ -155,4 +169,4 @@ export default{async fetch(req,env){
  if(m&&M=='POST'&&(isR||isA)){const o=await env.DB.prepare(`select id from orders where id=? and status in ('pending','awaiting') and (seller_id=? or ?)`).bind(m[1],user.id,isA?1:0).first();if(!o)return J({error:'Order not found'},404);
   await env.DB.batch([env.DB.prepare(`update orders set status='paid' where id=?`).bind(o.id),env.DB.prepare(STK).bind(o.id)]);await log(env,user,'sold','order:'+o.id);return J({ok:1})}
  return J({error:'Not found'},404)
- }catch(e){console.error(e);if(/no such (table|column)/i.test(String(e.message))){try{await init(env,/column/i.test(String(e.message)));return J({error:'Setting up database, please refresh'},503)}catch(x){console.error(x)}}return J({error:'Server error',hint:String(e&&e.message||e).slice(0,160)},500)}}};
+ }catch(e){console.error(e);if(/no such (table|column)/i.test(String(e.message))){try{await init(env,!/no such table: (users|categories|products)/i.test(String(e.message)));return J({error:'Setting up database, please refresh'},503)}catch(x){console.error(x)}}return J({error:'Server error',hint:String(e&&e.message||e).slice(0,160)},500)}}};
