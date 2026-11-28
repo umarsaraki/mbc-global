@@ -117,4 +117,4 @@ export default{async fetch(req,env){
   const f=await fetch('https://api.flutterwave.com/v3/payments',{method:'POST',headers:{Authorization:'Bearer '+env.FLW_SECRET_KEY,'content-type':'application/json'},body:JSON.stringify({tx_ref:ref,amount:total,currency:cur,redirect_url:u.origin+'/api/pay/verify',customer:{email:user.email,name:user.name},customizations:{title:'MBC GLOBAL'}})}).then(r=>r.json());
   return f.data&&f.data.link?J({link:f.data.link}):J({error:'Payment could not start'},502)}
  return J({error:'Not found'},404)
- }catch(e){console.error(e);if(/no such table/i.test(String(e.message))){try{await init(env);return J({error:'Setting up database, please refresh'},503)}catch(x){console.error(x)}}return J({error:'Server error'},500)}}};
+ }catch(e){console.error(e);if(/no such table/i.test(String(e.message))){try{await init(env);return J({error:'Setting up database, please refresh'},503)}catch(x){console.error(x)}}return J({error:'Server error',hint:String(e&&e.message||e).slice(0,160)},500)}}};
