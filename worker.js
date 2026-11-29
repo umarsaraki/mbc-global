@@ -67,7 +67,13 @@ create index if not exists ix_cv on conversations(user_id,created_at);
 create table if not exists chat_msgs(id integer primary key,conv_id text,sender text,body text,created_at integer);
 create index if not exists ix_cm on chat_msgs(conv_id,id);
 insert or ignore into countries(name,code,currency,symbol,rate,dial,flag) values('Nigeria','NG','NGN','₦',1500,'+234','🇳🇬'),('Ghana','GH','GHS','₵',15,'+233','🇬🇭'),('Kenya','KE','KES','KSh',130,'+254','🇰🇪'),('South Africa','ZA','ZAR','R',18,'+27','🇿🇦'),('United States','US','USD','$',1,'+1','🇺🇸'),('United Kingdom','GB','GBP','£',0.8,'+44','🇬🇧'),('Niger','NE','XOF','CFA',600,'+227','🇳🇪'),('Cameroon','CM','XAF','FCFA',600,'+237','🇨🇲'),('India','IN','INR','₹',84,'+91','🇮🇳'),('UAE','AE','AED','AED',3.67,'+971','🇦🇪');
-insert or ignore into settings(key,value) values('reseller_fee_usd','10')`;
+insert or ignore into settings(key,value) values('reseller_fee_usd','10');
+alter table countries add column fw integer default 1;
+alter table users add column gender text;
+alter table users add column dob text;
+alter table users add column address text;
+update countries set fw=0 where code in ('IN','AE');
+insert or ignore into countries(name,code,currency,symbol,rate,dial,flag) values('Uganda','UG','UGX','USh',3700,'+256','🇺🇬'),('Tanzania','TZ','TZS','TSh',2650,'+255','🇹🇿'),('Rwanda','RW','RWF','FRw',1400,'+250','🇷🇼'),('Zambia','ZM','ZMW','ZK',27,'+260','🇿🇲'),('Malawi','MW','MWK','MK',1750,'+265','🇲🇼'),('Egypt','EG','EGP','E£',50,'+20','🇪🇬'),('Ethiopia','ET','ETB','Br',130,'+251','🇪🇹'),('Mozambique','MZ','MZN','MT',64,'+258','🇲🇿'),('Senegal','SN','XOF','CFA',600,'+221','🇸🇳'),('Côte d''Ivoire','CI','XOF','CFA',600,'+225','🇨🇮'),('Burkina Faso','BF','XOF','CFA',600,'+226','🇧🇫'),('Mali','ML','XOF','CFA',600,'+223','🇲🇱'),('Benin','BJ','XOF','CFA',600,'+229','🇧🇯'),('Togo','TG','XOF','CFA',600,'+228','🇹🇬'),('Gabon','GA','XAF','FCFA',600,'+241','🇬🇦'),('Congo','CG','XAF','FCFA',600,'+242','🇨🇬'),('Canada','CA','CAD','$',1.37,'+1','🇨🇦'),('Germany','DE','EUR','€',0.92,'+49','🇩🇪'),('France','FR','EUR','€',0.92,'+33','🇫🇷'),('Italy','IT','EUR','€',0.92,'+39','🇮🇹'),('Spain','ES','EUR','€',0.92,'+34','🇪🇸'),('Netherlands','NL','EUR','€',0.92,'+31','🇳🇱'),('Ireland','IE','EUR','€',0.92,'+353','🇮🇪')`;
 const STK=`update products set stock=stock-(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id),sold=sold+(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id) where id in (select product_id from order_items where order_id=?1)`;
 const J=(d,s=200,h={})=>new Response(JSON.stringify(d),{status:s,headers:{'content-type':'application/json',...h}});
 const enc=new TextEncoder(),hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -76,7 +82,7 @@ const check=async(p,s)=>(await hash(p,s.split(':')[0]))===s;
 const sha=async t=>hex(await crypto.subtle.digest('SHA-256',enc.encode(t)));
 const tok=r=>(/sid=([a-f0-9]+)/.exec(r.headers.get('cookie')||'')||[])[1];
 const ck=(v,a)=>({'set-cookie':`sid=${v}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${a}`});
-async function me(r,env){const t=tok(r);if(!t)return null;return env.DB.prepare(`select u.id,u.name,u.username,u.email,u.role,u.country,u.phone,coalesce(u.balance,0) balance,coalesce(u.reseller_until,0) reseller_until,(select count(*) from notifications where user_id=u.id and coalesce(seen,0)=0) unread from sessions s join users u on u.id=s.user_id where s.token_hash=? and s.expires>? and u.status='active'`).bind(await sha(t),Date.now()).first()}
+async function me(r,env){const t=tok(r);if(!t)return null;return env.DB.prepare(`select u.id,u.name,u.username,u.email,u.role,u.country,u.phone,u.gender,u.dob,u.address,coalesce(u.balance,0) balance,coalesce(u.reseller_until,0) reseller_until,(select count(*) from notifications where user_id=u.id and coalesce(seen,0)=0) unread from sessions s join users u on u.id=s.user_id where s.token_hash=? and s.expires>? and u.status='active'`).bind(await sha(t),Date.now()).first()}
 async function sess(env,id){const t=hex(crypto.getRandomValues(new Uint8Array(32)));await env.DB.prepare('insert into sessions values(?,?,?)').bind(await sha(t),id,Date.now()+2592e6).run();return J({ok:1},200,ck(t,2592000))}
 const log=(env,u,a,d)=>env.DB.prepare('insert into audit_logs(user_id,action,detail,created_at) values(?,?,?,?)').bind(u.id,a,d,Date.now()).run();
 const ITYPES=['import-export','wholesale','sourcing','procurement','supply','logistics','partnerships','branding','industrial','digital','contact'];
@@ -118,7 +124,7 @@ export default{async fetch(req,env){
  if(p=='/api/banners')return J((await env.DB.prepare('select id,title,image,link from banners where active=1 order by id desc limit 8').all()).results);
  if(p=='/api/apps')return J((await env.DB.prepare('select id,name,image,description from apps where active=1 order by sort,id').all()).results);
  const am=p.match(/^\/api\/apps\/(\d+)$/);if(am){const r=await env.DB.prepare('select id,name,image,description,referral_url from apps where id=? and active=1').bind(am[1]).first();return r?J(r):J({error:'Not found'},404)}
- if(p=='/api/countries')return J((await env.DB.prepare('select name,code,currency,symbol,rate,dial,flag from countries where active=1 order by name').all()).results);
+ if(p=='/api/countries')return J((await env.DB.prepare('select name,code,currency,symbol,rate,dial,flag from countries where active=1 and coalesce(fw,1)=1 order by name').all()).results);
  const pm=p.match(/^\/api\/page\/(\w+)$/);if(pm){const r=await env.DB.prepare('select value from settings where key=?').bind('page_'+pm[1]).first();return J({value:r?r.value:''})}
  if(p=='/api/config'){const r=await env.DB.prepare(`select value from settings where key='payment_mode'`).first();return J({mode:r&&r.value=='auto'?'auto':'manual'})}
  if(p=='/api/products'){const q=u.searchParams,w=[`status='published'`,'(owner_id is null or owner_id in (select id from users where reseller_until>?))'],a=[Date.now()];
@@ -231,7 +237,10 @@ export default{async fetch(req,env){
   if(om[2]=='proof'&&M=='POST'){if(o.pay_status=='submitted')return J({error:'Already submitted'},400);const fd=await req.formData(),f=fd.get('file'),n=String(fd.get('name')||'').trim().slice(0,100);if(!n||!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>5e6)return J({error:'Enter your full name and a receipt image (max 5MB)'},400);
    const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});await env.DB.prepare(`update orders set pay_method='manual',pay_name=?,pay_proof=?,pay_status='submitted' where id=?`).bind(n,'/img/'+k,o.id).run();await notifyAdmins(env,'Manual payment submitted',`${OID(o)} · ${user.name} · ${o.currency} ${o.amount}. Please verify.`);return J({ok:1})}}
  if(p=='/api/wallet')return J({balance:user.balance,tx:(await env.DB.prepare('select type,amount,note,created_at from wallet_tx where user_id=? order by id desc limit 50').bind(user.id).all()).results});
- if(p=='/api/profile'&&M=='POST'){const b=await req.json(),n=String(b.name||'').trim().slice(0,100);if(!n)return J({error:'Enter your name'},400);await env.DB.prepare('update users set name=?,phone=? where id=?').bind(n,String(b.phone||'').trim().slice(0,30),user.id).run();return J({ok:1})}
+ if(p=='/api/profile'&&M=='POST'){const b=await req.json(),S=(k,n)=>String(b[k]||'').trim().slice(0,n),n=S('name',100),un=S('username',30).toLowerCase(),em=S('email',150).toLowerCase();
+  if(!n||!/^[\w.]{3,30}$/.test(un)||!/^\S+@\S+\.\S+$/.test(em))return J({error:'Check your name, username (3+ letters or numbers) and email'},400);
+  const g=['Male','Female','Other'].includes(b.gender)?b.gender:'',dob=/^\d{4}-\d{2}-\d{2}$/.test(b.dob||'')?b.dob:'',ct=await env.DB.prepare('select name from countries where name=?').bind(S('country',60)).first();
+  try{await env.DB.prepare('update users set name=?,username=?,email=?,phone=?,gender=?,dob=?,country=?,address=? where id=?').bind(n,un,em,S('phone',30),g,dob,ct?ct.name:user.country,S('address',300),user.id).run()}catch(e){return J({error:'That username or email is already used'},409)}return J({ok:1})}
  if(p=='/api/upload'){if(!isR&&!isA)return J({error:'Forbidden'},403);const f=(await req.formData()).get('file');if(!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>5e6)return J({error:'Image only, max 5MB'},400);const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});return J({url:'/img/'+k})}
  if(p=='/api/reseller/info'&&isR)return J({fee:+(await cfg(env,'reseller_fee_usd'))||10,until:user.reseller_until,balance:user.balance});
  if(p=='/api/reseller/subscribe'&&M=='POST'&&isR){const b=await req.json(),fee=+(await cfg(env,'reseller_fee_usd'))||10,rt=await rate(b.currency);
