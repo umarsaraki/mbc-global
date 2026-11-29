@@ -43,7 +43,31 @@ insert or ignore into settings(key,value) values('payment_mode','manual'),('what
 create table if not exists apps(id integer primary key,name text not null,image text,description text,active integer default 1,sort integer default 100);
 alter table products add column app_id integer;
 alter table products add column coins integer;
-alter table messages add column from_admin integer default 0`;
+alter table messages add column from_admin integer default 0;
+alter table users add column balance real default 0;
+alter table users add column reseller_until integer default 0;
+alter table products add column ptype text;
+alter table apps add column referral_url text;
+alter table notifications add column seen integer default 0;
+alter table orders add column kind text default 'order';
+alter table orders add column usd real;
+alter table orders add column amount real;
+alter table orders add column pay_method text;
+alter table orders add column pay_name text;
+alter table orders add column pay_proof text;
+alter table orders add column pay_status text;
+alter table orders add column reject_reason text;
+alter table orders add column note text;
+alter table orders add column details text;
+create table if not exists wallet_tx(id integer primary key,user_id integer,type text,amount real,note text,ref text,created_at integer);
+create table if not exists countries(id integer primary key,name text unique,code text,currency text,symbol text,rate real default 1,dial text,flag text,active integer default 1);
+create table if not exists bank_accounts(id integer primary key,country text,account_name text,account_number text,bank_name text,active integer default 1);
+create table if not exists conversations(id text primary key,user_id integer,status text default 'active',created_at integer,expires_at integer,last_at integer);
+create index if not exists ix_cv on conversations(user_id,created_at);
+create table if not exists chat_msgs(id integer primary key,conv_id text,sender text,body text,created_at integer);
+create index if not exists ix_cm on chat_msgs(conv_id,id);
+insert or ignore into countries(name,code,currency,symbol,rate,dial,flag) values('Nigeria','NG','NGN','₦',1500,'+234','🇳🇬'),('Ghana','GH','GHS','₵',15,'+233','🇬🇭'),('Kenya','KE','KES','KSh',130,'+254','🇰🇪'),('South Africa','ZA','ZAR','R',18,'+27','🇿🇦'),('United States','US','USD','$',1,'+1','🇺🇸'),('United Kingdom','GB','GBP','£',0.8,'+44','🇬🇧'),('Niger','NE','XOF','CFA',600,'+227','🇳🇪'),('Cameroon','CM','XAF','FCFA',600,'+237','🇨🇲'),('India','IN','INR','₹',84,'+91','🇮🇳'),('UAE','AE','AED','AED',3.67,'+971','🇦🇪');
+insert or ignore into settings(key,value) values('reseller_fee_usd','10')`;
 const STK=`update products set stock=stock-(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id),sold=sold+(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id) where id in (select product_id from order_items where order_id=?1)`;
 const J=(d,s=200,h={})=>new Response(JSON.stringify(d),{status:s,headers:{'content-type':'application/json',...h}});
 const enc=new TextEncoder(),hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -52,19 +76,34 @@ const check=async(p,s)=>(await hash(p,s.split(':')[0]))===s;
 const sha=async t=>hex(await crypto.subtle.digest('SHA-256',enc.encode(t)));
 const tok=r=>(/sid=([a-f0-9]+)/.exec(r.headers.get('cookie')||'')||[])[1];
 const ck=(v,a)=>({'set-cookie':`sid=${v}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${a}`});
-async function me(r,env){const t=tok(r);if(!t)return null;return env.DB.prepare(`select u.id,u.name,u.username,u.email,u.role,u.whatsapp from sessions s join users u on u.id=s.user_id where s.token_hash=? and s.expires>? and u.status='active'`).bind(await sha(t),Date.now()).first()}
+async function me(r,env){const t=tok(r);if(!t)return null;return env.DB.prepare(`select u.id,u.name,u.username,u.email,u.role,u.country,u.phone,coalesce(u.balance,0) balance,coalesce(u.reseller_until,0) reseller_until,(select count(*) from notifications where user_id=u.id and coalesce(seen,0)=0) unread from sessions s join users u on u.id=s.user_id where s.token_hash=? and s.expires>? and u.status='active'`).bind(await sha(t),Date.now()).first()}
 async function sess(env,id){const t=hex(crypto.getRandomValues(new Uint8Array(32)));await env.DB.prepare('insert into sessions values(?,?,?)').bind(await sha(t),id,Date.now()+2592e6).run();return J({ok:1},200,ck(t,2592000))}
 const log=(env,u,a,d)=>env.DB.prepare('insert into audit_logs(user_id,action,detail,created_at) values(?,?,?,?)').bind(u.id,a,d,Date.now()).run();
-async function settle(env,id){
-  const v=await fetch(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(id)}/verify`,{headers:{Authorization:'Bearer '+env.FLW_SECRET_KEY}}).then(r=>r.json()),d=v.data;if(!d)return 0;
-  const o=await env.DB.prepare('select * from orders where tx_ref=?').bind(d.tx_ref).first();if(!o)return 0;
-  if(await env.DB.prepare('select 1 from payments where flw_id=?').bind(String(d.id)).first())return o.status=='paid'?1:0;
-  const ok=d.status=='successful'&&d.amount>=o.total&&d.currency==o.currency;
-  const s=[env.DB.prepare('insert or ignore into payments(order_id,tx_ref,flw_id,amount,currency,status,created_at) values(?,?,?,?,?,?,?)').bind(o.id,d.tx_ref,String(d.id),d.amount,d.currency,d.status,Date.now())];
-  if(ok&&o.status=='pending'){s.push(env.DB.prepare(`update orders set status='paid' where id=?`).bind(o.id),env.DB.prepare(`update products set stock=stock-(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id),sold=sold+(select qty from order_items oi where oi.order_id=?1 and oi.product_id=products.id) where id in (select product_id from order_items where order_id=?1)`).bind(o.id))}
-  await env.DB.batch(s);return ok?1:0}
 const ITYPES=['import-export','wholesale','sourcing','procurement','supply','logistics','partnerships','branding','industrial','digital','contact'];
-const T=['apps','inquiries','users','order_items','wishlists','products','categories','orders','payments','vendors','banners','settings','messages','notifications','audit_logs'];
+const T=['countries','bank_accounts','wallet_tx','apps','inquiries','users','order_items','wishlists','products','categories','orders','payments','vendors','banners','settings','messages','notifications','audit_logs'];
+const RSTK=STK.replace('stock=stock-','stock=stock+').replace('sold=sold+','sold=sold-');
+const OID=o=>'ORD-'+new Date(o.created_at).toISOString().slice(0,10).replace(/-/g,'')+'-'+String(o.id).padStart(3,'0');
+const notify=(env,uid,t,b)=>env.DB.prepare('insert into notifications(user_id,title,body,created_at) values(?,?,?,?)').bind(uid,t,b,Date.now()).run();
+const notifyAdmins=(env,t,b)=>env.DB.prepare(`insert into notifications(user_id,title,body,created_at) select id,?,?,? from users where role='admin'`).bind(t,b,Date.now()).run();
+const cfg=async(env,k)=>{const r=await env.DB.prepare('select value from settings where key=?').bind(k).first();return r?r.value:''};
+const credit=(env,uid,usd,type,note,ref)=>env.DB.batch([env.DB.prepare('update users set balance=coalesce(balance,0)+? where id=?').bind(usd,uid),env.DB.prepare('insert into wallet_tx(user_id,type,amount,note,ref,created_at) values(?,?,?,?,?,?)').bind(uid,type,usd,note,ref||'',Date.now())]);
+const CID=()=>'CHAT-'+[...crypto.getRandomValues(new Uint8Array(4))].map(x=>x.toString(36).toUpperCase().padStart(2,'0')).join('');
+async function closeExp(env){const r=(await env.DB.prepare(`select id,user_id from conversations where status='active' and expires_at<?`).bind(Date.now()).all()).results;for(const c of r){await env.DB.prepare(`update conversations set status='closed' where id=?`).bind(c.id).run();await notify(env,c.user_id,'Conversation expired','Chat '+c.id+' expired after 24 hours. You can start a new chat anytime.');await notifyAdmins(env,'Conversation closed','Chat '+c.id+' closed automatically after 24 hours.')}}
+async function approve(env,o){const k=o.kind||'order',r=await env.DB.prepare(`update orders set status=?,pay_status='verified' where id=? and status='pending'`).bind(k=='order'?'processing':'completed',o.id).run();if(!r.meta.changes)return false;
+ if(k=='deposit'){await credit(env,o.user_id,o.usd,'deposit','Deposit '+OID(o),o.tx_ref);await notify(env,o.user_id,'Deposit confirmed','Your wallet has been credited.')}
+ else if(k=='subscription'){const u=await env.DB.prepare('select reseller_until from users where id=?').bind(o.user_id).first();await env.DB.prepare('update users set reseller_until=? where id=?').bind(Math.max(Date.now(),(u&&u.reseller_until)||0)+30*864e5,o.user_id).run();await notify(env,o.user_id,'Subscription active','Your reseller subscription is active for 30 days.')}
+ else{await env.DB.prepare(STK).bind(o.id).run();await notify(env,o.user_id,'Payment confirmed',OID(o)+': payment confirmed. Your order is being processed.')}
+ return true}
+async function settle(env,id){const key=env.FLW_SECRET_KEY||await cfg(env,'flw_secret_key');if(!key)return 0;
+ const v=await fetch(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(id)}/verify`,{headers:{Authorization:'Bearer '+key}}).then(r=>r.json()),d=v.data;if(!d||!d.tx_ref||d.status=='pending')return 0;
+ const o=await env.DB.prepare('select * from orders where tx_ref=?').bind(d.tx_ref).first();if(!o)return 0;
+ if(await env.DB.prepare(`select 1 from payments where flw_id=? and status='successful'`).bind(String(d.id)).first())return o.pay_status=='verified'?1:0;
+ const ok=d.status=='successful'&&+d.amount>=+o.amount&&d.currency==o.currency;
+ await env.DB.prepare('insert or ignore into payments(order_id,tx_ref,flw_id,amount,currency,status,created_at) values(?,?,?,?,?,?,?)').bind(o.id,d.tx_ref,String(d.id),d.amount,d.currency,ok?'successful':'failed',Date.now()).run();
+ if(!ok)return 0;
+ await env.DB.prepare(`update orders set pay_method='flutterwave' where id=? and status='pending'`).bind(o.id).run();
+ if(await approve(env,o)){const it=(await env.DB.prepare(`select group_concat(name||' x'||qty,', ') s from order_items where order_id=?`).bind(o.id).first()).s,cu=await env.DB.prepare('select name,email from users where id=?').bind(o.user_id).first();await notifyAdmins(env,'Flutterwave payment confirmed',`${OID(o)} · ${cu.name} (${cu.email}) · ${it||o.kind} · ${d.currency} ${d.amount} · ref ${d.tx_ref}`)}
+ return 1}
 async function init(env,mo){if(!mo)await env.DB.batch(SCHEMA.split(';\n').map(s=>env.DB.prepare(s)));for(const s of MIG.split(';\n')){try{await env.DB.prepare(s).run()}catch(e){}}}
 export default{async fetch(req,env){
  const u=new URL(req.url),p=u.pathname,M=req.method;
@@ -78,9 +117,11 @@ export default{async fetch(req,env){
  if(p=='/api/categories')return J((await env.DB.prepare('select * from categories order by sort,id').all()).results);
  if(p=='/api/banners')return J((await env.DB.prepare('select id,title,image,link from banners where active=1 order by id desc limit 8').all()).results);
  if(p=='/api/apps')return J((await env.DB.prepare('select id,name,image,description from apps where active=1 order by sort,id').all()).results);
- const am=p.match(/^\/api\/apps\/(\d+)$/);if(am){const r=await env.DB.prepare('select id,name,image,description from apps where id=? and active=1').bind(am[1]).first();return r?J(r):J({error:'Not found'},404)}
+ const am=p.match(/^\/api\/apps\/(\d+)$/);if(am){const r=await env.DB.prepare('select id,name,image,description,referral_url from apps where id=? and active=1').bind(am[1]).first();return r?J(r):J({error:'Not found'},404)}
+ if(p=='/api/countries')return J((await env.DB.prepare('select name,code,currency,symbol,rate,dial,flag from countries where active=1 order by name').all()).results);
+ const pm=p.match(/^\/api\/page\/(\w+)$/);if(pm){const r=await env.DB.prepare('select value from settings where key=?').bind('page_'+pm[1]).first();return J({value:r?r.value:''})}
  if(p=='/api/config'){const r=await env.DB.prepare(`select value from settings where key='payment_mode'`).first();return J({mode:r&&r.value=='auto'?'auto':'manual'})}
- if(p=='/api/products'){const q=u.searchParams,w=[`status='published'`],a=[];
+ if(p=='/api/products'){const q=u.searchParams,w=[`status='published'`,'(owner_id is null or owner_id in (select id from users where reseller_until>?))'],a=[Date.now()];
   if(q.get('q')){w.push('(name like ? or description like ?)');a.push('%'+q.get('q')+'%','%'+q.get('q')+'%')}
   if(q.get('cat')){w.push('category_id=?');a.push(q.get('cat'))}
   if(q.get('f'))w.push('featured=1');
@@ -88,7 +129,7 @@ export default{async fetch(req,env){
   const rnd=q.get('sort')=='random',o=rnd?'(id*7919+?)%10007':({new:'id desc',low:'price asc',high:'price desc',best:'sold desc',coins:'coins asc,price asc'}[q.get('sort')]||'id desc');
   return J((await env.DB.prepare(`select * from products where ${w.join(' and ')} order by ${o} limit 24 offset ?`).bind(...a,...(rnd?[(+q.get('seed')||0)|0]:[]),Math.max(0,+q.get('page')||0)*24).all()).results)}
  let m=p.match(/^\/api\/products\/(\d+)$/);
- if(m){const r=await env.DB.prepare(`select * from products where id=? and status='published'`).bind(m[1]).first();return r?J(r):J({error:'Not found'},404)}
+ if(m){const r=await env.DB.prepare(`select * from products where id=? and status='published' and (owner_id is null or owner_id in (select id from users where reseller_until>?))`).bind(m[1],Date.now()).first();return r?J(r):J({error:'Not found'},404)}
  if(p=='/api/auth/register'){const b=await req.json(),{name,username,email,country,phone,pin,password}=b;
   if(!name||!/^[\w.]{3,30}$/.test(username||'')||!/^\S+@\S+\.\S+$/.test(email||'')||!country||!phone||!/^\d{4}$/.test(pin||'')||(password||'').length<8)return J({error:'Check your details: username 3+ chars, PIN 4 digits, password 8+ chars'},400);
   try{const adm=email.toLowerCase()==(env.ADMIN_EMAIL||'-').toLowerCase();
@@ -98,7 +139,7 @@ export default{async fetch(req,env){
   const r=await env.DB.prepare(`select id,pass_hash from users where (email=?1 or username=?1) and status='active'`).bind(l).first();
   if(!r||!await check(b.password||'',r.pass_hash))return J({error:'Wrong login details'},401);return sess(env,r.id)}
  if(p=='/api/auth/logout'){const t=tok(req);if(t)await env.DB.prepare('delete from sessions where token_hash=?').bind(await sha(t)).run();return J({ok:1},200,ck('',0))}
- if(p=='/api/webhook'){if(!env.FLW_SECRET_HASH||req.headers.get('verif-hash')!=env.FLW_SECRET_HASH)return J({error:'Bad signature'},401);const b=await req.json();if(b.data&&b.data.id)await settle(env,b.data.id);return J({ok:1})}
+ if(p=='/api/webhook'){const hs=env.FLW_SECRET_HASH||await cfg(env,'flw_secret_hash');if(!hs||req.headers.get('verif-hash')!=hs)return J({error:'Bad signature'},401);const b=await req.json();if(b.data&&b.data.id)await settle(env,b.data.id);return J({ok:1})}
  if(p=='/api/pay/verify'){const id=u.searchParams.get('transaction_id');const ok=id?await settle(env,id):0;return Response.redirect(u.origin+'/#/orders?paid='+ok,302)}
  if(p=='/api/inquiry'&&M=='POST'){const b=await req.json(),s=(k,n)=>String(b[k]||'').trim().slice(0,n);
   if(!ITYPES.includes(b.type)||!s('name',100)||!/^\S+@\S+\.\S+$/.test(s('email',150))||s('details',2000).length<10)return J({error:'Enter your name, a valid email and at least 10 characters of details'},400);
@@ -106,17 +147,36 @@ export default{async fetch(req,env){
  const user=await me(req,env);
  if(p.startsWith('/api/admin')){
   if(!user||user.role!='admin')return J({error:'Forbidden'},403);
-  if(p=='/api/admin/stats')return J(await env.DB.prepare(`select (select count(*) from users) users,(select count(*) from products) products,(select count(*) from orders) orders,(select coalesce(sum(amount),0) from payments where status='successful') revenue`).first());
+  if(p=='/api/admin/stats')return J(await env.DB.prepare(`select (select count(*) from users) users,(select count(*) from products) products,(select count(*) from orders) orders,(select coalesce(sum(usd),0) from orders where kind='order' and status in ('processing','completed')) revenue,(select count(*) from orders where status='pending' and pay_status='submitted') verify,(select count(*) from conversations where status='active') chats`).first());
   if(p=='/api/admin/upload'){const f=(await req.formData()).get('file');if(!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>3e6)return J({error:'Image only, max 3MB'},400);const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});return J({url:'/img/'+k})}
-  m=p.match(/^\/api\/admin\/chat(?:\/(\d+))?$/);
-  if(m){if(!m[1])return J((await env.DB.prepare(`select m.user_id,u.name,u.email,m.body,m.created_at,m.from_admin from messages m join users u on u.id=m.user_id where m.id in (select max(id) from messages where subject='chat' group by user_id) order by m.id desc limit 100`).all()).results);
-   if(M=='POST'){const b=await req.json(),t=String(b.body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);await env.DB.prepare(`insert into messages(user_id,subject,body,created_at,from_admin) values(?,'chat',?,?,1)`).bind(m[1],t,Date.now()).run();return J({ok:1})}
-   return J({user:await env.DB.prepare('select name,email from users where id=?').bind(m[1]).first(),rows:(await env.DB.prepare(`select id,body,from_admin,created_at from messages where user_id=? and subject='chat' order by id limit 200`).bind(m[1]).all()).results})}
+  m=p.match(/^\/api\/admin\/chat(?:\/(CHAT-[A-Z0-9]{8}))?(?:\/(close))?$/);
+  if(m){await closeExp(env);
+   if(!m[1])return J((await env.DB.prepare(`select c.id,c.status,c.created_at,c.expires_at,u.name,(select sender from chat_msgs x where x.conv_id=c.id order by x.id desc limit 1) lastsender,(select body from chat_msgs x where x.conv_id=c.id order by x.id desc limit 1) last from conversations c join users u on u.id=c.user_id order by c.last_at desc limit 100`).all()).results);
+   const c=await env.DB.prepare('select c.*,u.name,u.email from conversations c join users u on u.id=c.user_id where c.id=?').bind(m[1]).first();if(!c)return J({error:'Not found'},404);
+   if(m[2]&&M=='POST'){await env.DB.prepare(`update conversations set status='closed' where id=?`).bind(c.id).run();await notify(env,c.user_id,'Conversation closed','Chat '+c.id+' was closed by support. You can start a new chat anytime.');return J({ok:1})}
+   if(M=='POST'){if(c.status!='active')return J({error:'This conversation is closed'},403);const t=String((await req.json()).body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);await env.DB.batch([env.DB.prepare(`insert into chat_msgs(conv_id,sender,body,created_at) values(?,'human',?,?)`).bind(c.id,t,Date.now()),env.DB.prepare('update conversations set last_at=? where id=?').bind(Date.now(),c.id)]);await notify(env,c.user_id,'New support reply','MBC Human replied in chat '+c.id);return J({ok:1})}
+   return J({conv:c,msgs:(await env.DB.prepare('select sender,body,created_at from chat_msgs where conv_id=? order by id').bind(c.id).all()).results})}
+  if(p=='/api/admin/orderlist')return J((await env.DB.prepare(`select o.id,o.kind,o.usd,o.amount,o.currency,o.status,o.pay_method,o.pay_status,o.created_at,u.name from orders o join users u on u.id=o.user_id order by o.id desc limit 200`).all()).results);
+  m=p.match(/^\/api\/admin\/order\/(\d+)$/);
+  if(m){const o=await env.DB.prepare('select o.*,u.name cname,u.email,u.phone,u.country from orders o join users u on u.id=o.user_id where o.id=?').bind(m[1]).first();if(!o)return J({error:'Not found'},404);
+   if(M=='GET')return J({order:o,items:(await env.DB.prepare('select name,price,qty from order_items where order_id=?').bind(o.id).all()).results,pays:(await env.DB.prepare('select flw_id,amount,currency,status from payments where order_id=?').bind(o.id).all()).results});
+   const b=await req.json(),act=b.action,reason=String(b.reason||'').trim().slice(0,300);
+   if(act=='note'){await env.DB.prepare('update orders set note=? where id=?').bind(String(b.note||'').slice(0,500),o.id).run();return J({ok:1})}
+   if(act=='verify'){if(o.status!='pending')return J({error:'Only pending orders can be verified'},400);if(!await approve(env,o))return J({error:'Already processed'},400);await env.DB.prepare(`update orders set pay_method=coalesce(pay_method,'manual') where id=?`).bind(o.id).run();await log(env,user,'verify','order:'+o.id);return J({ok:1})}
+   if(act=='complete'){if(o.status!='processing')return J({error:'Only processing orders can be completed'},400);await env.DB.prepare(`update orders set status='completed' where id=?`).bind(o.id).run();await notify(env,o.user_id,'Order completed',OID(o)+' has been delivered. Thank you for choosing MBC GLOBAL.');await log(env,user,'complete','order:'+o.id);return J({ok:1})}
+   if(act=='reject'){if(!reason)return J({error:'Enter the reason'},400);if(o.status!='pending'&&o.status!='processing')return J({error:'This order cannot be rejected'},400);
+    const paid=o.pay_status=='verified',st=[env.DB.prepare(`update orders set status='rejected',pay_status=?,reject_reason=? where id=?`).bind(paid?'refunded':'rejected',reason,o.id)];
+    if(paid&&o.kind=='order')st.push(env.DB.prepare(RSTK).bind(o.id));await env.DB.batch(st);if(paid)await credit(env,o.user_id,o.usd,'refund','Refund for '+OID(o),o.tx_ref);
+    await notify(env,o.user_id,paid?'Order rejected – refunded':'Order rejected',OID(o)+': '+reason+(paid?' The amount was added to your wallet.':''));await log(env,user,'reject','order:'+o.id);return J({ok:1})}
+   return J({error:'Unknown action'},400)}
+  m=p.match(/^\/api\/admin\/renew\/(\d+)$/);
+  if(m&&M=='POST'){const b=await req.json(),days=Math.max(1,Math.min(365,+b.days||30)),r=await env.DB.prepare('select reseller_until from users where id=?').bind(m[1]).first();if(!r)return J({error:'Not found'},404);await env.DB.prepare('update users set reseller_until=? where id=?').bind(Math.max(Date.now(),r.reseller_until||0)+days*864e5,m[1]).run();await notify(env,+m[1],'Reseller subscription renewed','Your reseller subscription was renewed for '+days+' days.');await log(env,user,'renew','user:'+m[1]);return J({ok:1})}
   m=p.match(/^\/api\/admin\/(\w+)(?:\/(\d+))?$/);if(!m||!T.includes(m[1]))return J({error:'Not found'},404);
   const t=m[1],cols=(await env.DB.prepare(`pragma table_info(${t})`).all()).results.map(c=>c.name).filter(c=>!c.endsWith('_hash'));
-  if(M=='GET')return J({cols,rows:(await env.DB.prepare(`select ${cols.join()} from ${t} order by id desc limit 200`).all()).results});
+  if(M=='GET'){const rows=(await env.DB.prepare(`select ${cols.join()} from ${t} order by id desc limit 200`).all()).results;if(t=='settings')rows.forEach(r=>{if(/^flw_/.test(r.key)&&r.value)r.value='••••'+String(r.value).slice(-4)});return J({cols,rows})}
   if(M=='DELETE'){await env.DB.prepare(`delete from ${t} where id=?`).bind(m[2]).run();await log(env,user,'delete',t+':'+m[2]);return J({ok:1})}
   const b=await req.json(),v={};cols.forEach(c=>{if(c!='id'&&c in b)v[c]=b[c]===''?null:b[c]});
+  if(t=='settings'&&String(v.value||'').startsWith('••••'))delete v.value;
   if(t=='users'&&b.password)v.pass_hash=await hash(b.password);
   if(M=='POST'&&cols.includes('created_at')&&!v.created_at)v.created_at=Date.now();
   if(M=='POST')for(const x in v)if(v[x]===null)delete v[x];
@@ -130,43 +190,63 @@ export default{async fetch(req,env){
   if((b.new||'').length<8)return J({error:'New password must be 8+ characters'},400);
   await env.DB.prepare('update users set pass_hash=? where id=?').bind(await hash(b.new),user.id).run();
   await env.DB.prepare('delete from sessions where user_id=? and token_hash!=?').bind(user.id,await sha(tok(req))).run();return J({ok:1})}
- if(p=='/api/chat'){if(M=='POST'){const b=await req.json(),t=String(b.body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);await env.DB.prepare(`insert into messages(user_id,subject,body,created_at,from_admin) values(?,'chat',?,?,0)`).bind(user.id,t,Date.now()).run();return J({ok:1})}
-  return J((await env.DB.prepare(`select id,body,from_admin,created_at from messages where user_id=? and subject='chat' order by id limit 200`).bind(user.id).all()).results)}
+ const cm=p.match(/^\/api\/chat(?:\/(CHAT-[A-Z0-9]{8}))?$/);
+ if(cm){await closeExp(env);const cid=cm[1];
+  if(!cid){if(M=='POST'){const a=await env.DB.prepare(`select id from conversations where user_id=? and status='active'`).bind(user.id).first();if(a)return J({id:a.id});const id=CID(),n=Date.now();await env.DB.batch([env.DB.prepare(`insert into conversations(id,user_id,status,created_at,expires_at,last_at) values(?,?,'active',?,?,?)`).bind(id,user.id,n,n+864e5,n),env.DB.prepare(`insert into chat_msgs(conv_id,sender,body,created_at) values(?,'ai',?,?)`).bind(id,'Hello! 👋 Welcome to MBC GLOBAL Support. How can we help you today? If your message is about an order, please include your Order ID.',n)]);await notifyAdmins(env,'New support chat',`${user.name} started chat ${id}`);return J({id})}
+   return J((await env.DB.prepare(`select c.id,c.status,c.created_at,(select body from chat_msgs m where m.conv_id=c.id order by m.id desc limit 1) last from conversations c where c.user_id=? order by c.created_at desc limit 30`).bind(user.id).all()).results)}
+  const c=await env.DB.prepare('select * from conversations where id=? and user_id=?').bind(cid,user.id).first();if(!c)return J({error:'Not found'},404);
+  if(M=='POST'){if(c.status!='active'||c.expires_at<Date.now())return J({error:'This conversation has expired. Please start a new chat.'},403);const t=String((await req.json()).body||'').trim().slice(0,1000);if(!t)return J({error:'Write a message'},400);const n=Date.now(),cnt=await env.DB.prepare(`select count(*) n from chat_msgs where conv_id=? and sender='user'`).bind(cid).first(),st=[env.DB.prepare(`insert into chat_msgs(conv_id,sender,body,created_at) values(?,'user',?,?)`).bind(cid,t,n),env.DB.prepare('update conversations set last_at=? where id=?').bind(n,cid)];
+   if(!cnt.n)st.push(env.DB.prepare(`insert into chat_msgs(conv_id,sender,body,created_at) values(?,'ai',?,?)`).bind(cid,'Thanks! Your message has been received. A support agent (MBC Human) will reply here shortly.',n+1));
+   await env.DB.batch(st);await notifyAdmins(env,'New chat message',`${user.name} (${cid}): ${t.slice(0,80)}`);return J({ok:1})}
+  return J({conv:c,msgs:(await env.DB.prepare('select sender,body,created_at from chat_msgs where conv_id=? order by id').bind(cid).all()).results})}
  m=p.match(/^\/api\/my\/(messages|notifications|payments|wishlist)$/);
  if(m){const w=m[1];
   if(w=='wishlist'&&M=='POST'){const b=await req.json(),r=await env.DB.prepare('delete from wishlists where user_id=? and product_id=?').bind(user.id,+b.id).run();if(!r.meta.changes)await env.DB.prepare('insert or ignore into wishlists(user_id,product_id) values(?,?)').bind(user.id,+b.id).run();return J({ok:1})}
-  const q={messages:'select subject,body,created_at from messages where user_id=? order by id desc limit 50',notifications:'select title,body,created_at from notifications where user_id=? order by id desc limit 50',payments:'select p.tx_ref,p.amount,p.currency,p.status,p.created_at from payments p join orders o on o.id=p.order_id where o.user_id=? order by p.id desc limit 50',wishlist:`select pr.* from wishlists w join products pr on pr.id=w.product_id where w.user_id=? and pr.status='published' order by w.id desc`}[w];
-  return J((await env.DB.prepare(q).bind(user.id).all()).results)}
- if(p=='/api/orders'&&M=='GET')return J((await env.DB.prepare('select id,total,currency,status,method,created_at,(select group_concat(name||\' x\'||qty,\', \') from order_items where order_id=orders.id) items from orders where user_id=? order by id desc limit 50').bind(user.id).all()).results);
- if(p=='/api/orders'&&M=='POST'){const b=await req.json(),items=Array.isArray(b.items)?b.items.slice(0,50):[],addr=String(b.address||'').trim().slice(0,500);
-  if(!items.length||!addr)return J({error:'Cart and address required'},400);
-  const ids=items.map(i=>+i.id),rows=(await env.DB.prepare(`select * from products where status='published' and id in (${ids.map(()=>'?').join()})`).bind(...ids).all()).results,G={};
-  for(const i of items){const r=rows.find(x=>x.id==i.id),q=Math.max(1,Math.min(99,+i.qty|0));if(!r||r.stock<q)return J({error:'Unavailable: '+(r?r.name:i.id)},400);const k=r.owner_id||0;G[k]=G[k]||{t:0,L:[]};G[k].t+=r.price*q;G[k].L.push([r,q])}
-  const st=Object.fromEntries((await env.DB.prepare(`select key,value from settings where key in ('payment_mode','whatsapp')`).all()).results.map(x=>[x.key,x.value])),auto=st.payment_mode=='auto',out=[];
-  for(const k in G){const g=G[k],store=k=='0',wa=String(store?st.whatsapp:((await env.DB.prepare('select whatsapp from users where id=?').bind(k).first())||{}).whatsapp||'').replace(/\D/g,''),fw=store&&auto;
-   if(!fw&&!wa)return J({error:store?'The store WhatsApp number is not set yet. Please contact admin.':'This seller has not set a WhatsApp number yet.'},400);
-   const cur=g.L[0][0].currency||'NGN',ref='MBC-'+crypto.randomUUID(),o=await env.DB.prepare('insert into orders(user_id,total,currency,status,tx_ref,address,created_at,seller_id,method) values(?,?,?,?,?,?,?,?,?)').bind(user.id,g.t,cur,fw?'pending':'awaiting',ref,addr,Date.now(),store?null:+k,fw?'flutterwave':'whatsapp').run(),oid=o.meta.last_row_id;
-   await env.DB.batch(g.L.map(([r,q])=>env.DB.prepare('insert into order_items(order_id,product_id,name,price,qty) values(?,?,?,?,?)').bind(oid,r.id,r.name,r.price,q)));
-   if(fw){const f=await fetch('https://api.flutterwave.com/v3/payments',{method:'POST',headers:{Authorization:'Bearer '+env.FLW_SECRET_KEY,'content-type':'application/json'},body:JSON.stringify({tx_ref:ref,amount:g.t,currency:cur,redirect_url:u.origin+'/api/pay/verify',customer:{email:user.email,name:user.name},customizations:{title:'MBC GLOBAL'}})}).then(r=>r.json());
-    if(!(f.data&&f.data.link))return J({error:'Payment could not start'},502);out.push({id:oid,method:'flutterwave',link:f.data.link})}
-   else{const msg=`Hello, I want to order on MBC GLOBAL.\nOrder #${oid}\n`+g.L.map(([r,q])=>`- ${r.name} x${q}`).join('\n')+`\nTotal: ${cur} ${g.t}\nName: ${user.name}\nAddress: ${addr}`;out.push({id:oid,method:'whatsapp',seller:store?'MBC GLOBAL':g.L[0][0].vendor,link:'https://wa.me/'+wa+'?text='+encodeURIComponent(msg)})}}
-  return J({orders:out})}
- const isR=user.role=='reseller',isA=user.role=='admin';
+  const q={messages:'select subject,body,created_at from messages where user_id=? order by id desc limit 50',notifications:'select title,body,created_at from notifications where user_id=? order by id desc limit 50',payments:'select id,kind,amount,currency,pay_method,pay_status,status,created_at from orders where user_id=? and pay_status is not null order by id desc limit 50',wishlist:`select pr.* from wishlists w join products pr on pr.id=w.product_id where w.user_id=? and pr.status='published' order by w.id desc`}[w];
+  const rs=(await env.DB.prepare(q).bind(user.id).all()).results;if(w=='notifications')await env.DB.prepare('update notifications set seen=1 where user_id=?').bind(user.id).run();return J(rs)}
+ const isR=user.role=='reseller',isA=user.role=='admin',rate=async c=>(await env.DB.prepare('select currency,rate from countries where currency=? and active=1 limit 1').bind(String(c||'USD')).first())||{currency:'USD',rate:1};
+ const om=p.match(/^\/api\/orders(?:\/(\d+))?(?:\/(online|manual|proof))?$/);
+ if(om&&!om[1]&&M=='GET')return J((await env.DB.prepare(`select id,kind,usd,amount,currency,status,pay_method,pay_status,reject_reason,created_at,(select group_concat(name||' x'||qty,', ') from order_items where order_id=orders.id) items,(select p.image from order_items oi join products p on p.id=oi.product_id where oi.order_id=orders.id limit 1) image from orders where user_id=? order by id desc limit 50`).bind(user.id).all()).results);
+ if(om&&!om[1]&&M=='POST'){const b=await req.json(),items=Array.isArray(b.items)?b.items.slice(0,50):[],d=b.details||{};
+  if(!items.length)return J({error:'Cart is empty'},400);
+  const ids=items.map(i=>+i.id),rows=(await env.DB.prepare(`select * from products where status='published' and id in (${ids.map(()=>'?').join()}) and (owner_id is null or owner_id in (select id from users where reseller_until>?))`).bind(...ids,Date.now()).all()).results,T=new Set(),own=new Set(),L=[];let usd=0;
+  for(const i of items){const r=rows.find(x=>x.id==i.id),q=Math.max(1,Math.min(99,+i.qty|0));if(!r||r.stock<q)return J({error:'Unavailable: '+(r?r.name:i.id)},400);usd+=r.price*q;T.add(r.app_id||r.ptype=='coin'?'coin':(r.ptype||'physical'));own.add(r.owner_id||0);L.push([r,q])}
+  const S=k=>String(d[k]||'').trim().slice(0,300);
+  if(T.has('coin')&&!S('app_user_id'))return J({error:'Enter the App User ID / Account ID'},400);
+  if(T.has('physical')&&!['d_name','d_phone','d_country','d_state','d_city','d_address'].every(k=>S(k)))return J({error:'Please fill all delivery details'},400);
+  if(T.has('service')&&!S('s_details'))return J({error:'Enter the service details'},400);
+  const rt=await rate(b.currency),det=JSON.stringify(Object.fromEntries(Object.keys(d).filter(k=>/^(app_user_id|d_\w+|s_details)$/.test(k)).map(k=>[k,S(k)])));
+  const o=await env.DB.prepare(`insert into orders(user_id,kind,total,usd,amount,currency,status,tx_ref,details,created_at,seller_id) values(?,'order',?,?,?,?,'pending',?,?,?,?)`).bind(user.id,usd,usd,Math.round(usd*rt.rate*100)/100,rt.currency,'MBC-'+crypto.randomUUID(),det,Date.now(),own.size==1&&!own.has(0)?[...own][0]:null).run(),oid=o.meta.last_row_id;
+  await env.DB.batch(L.map(([r,q])=>env.DB.prepare('insert into order_items(order_id,product_id,name,price,qty) values(?,?,?,?,?)').bind(oid,r.id,r.name,r.price,q)));
+  return J({id:oid})}
+ if(p=='/api/deposit'&&M=='POST'){const b=await req.json(),rt=await rate(b.currency),a=Math.round((+b.amount||0)*100)/100;if(!(a>0))return J({error:'Enter an amount'},400);const usd=Math.round(a/rt.rate*100)/100;
+  const o=await env.DB.prepare(`insert into orders(user_id,kind,total,usd,amount,currency,status,tx_ref,created_at) values(?,'deposit',?,?,?,?,'pending',?,?)`).bind(user.id,usd,usd,a,rt.currency,'MBC-'+crypto.randomUUID(),Date.now()).run();return J({id:o.meta.last_row_id})}
+ if(om&&om[1]){const o=await env.DB.prepare('select * from orders where id=? and user_id=?').bind(om[1],user.id).first();if(!o)return J({error:'Order not found'},404);
+  if(!om[2]&&M=='GET'){const items=(await env.DB.prepare('select name,price,qty from order_items where order_id=?').bind(o.id).all()).results;delete o.tx_ref;return J({...o,items})}
+  if(o.status!='pending')return J({error:'This order is not waiting for payment'},400);
+  if(om[2]=='online'&&M=='POST'){if(o.pay_status=='submitted')return J({error:'A manual payment was already submitted'},400);const key=env.FLW_SECRET_KEY||await cfg(env,'flw_secret_key');if(!key)return J({error:'Online payment is not available yet'},400);
+   const f=await fetch('https://api.flutterwave.com/v3/payments',{method:'POST',headers:{Authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({tx_ref:o.tx_ref,amount:o.amount,currency:o.currency,redirect_url:u.origin+'/api/pay/verify',customer:{email:user.email,name:user.name},customizations:{title:'MBC GLOBAL'},meta:{order:OID(o)}})}).then(r=>r.json());
+   return f.data&&f.data.link?J({link:f.data.link}):J({error:'Payment could not start'},502)}
+  if(om[2]=='manual'&&M=='GET'){const a=await env.DB.prepare('select account_name,account_number,bank_name from bank_accounts where country=? and active=1 order by id desc limit 1').bind(user.country||'').first();return J(a?{account:a,amount:o.amount,currency:o.currency}:{unavailable:true})}
+  if(om[2]=='proof'&&M=='POST'){if(o.pay_status=='submitted')return J({error:'Already submitted'},400);const fd=await req.formData(),f=fd.get('file'),n=String(fd.get('name')||'').trim().slice(0,100);if(!n||!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>5e6)return J({error:'Enter your full name and a receipt image (max 5MB)'},400);
+   const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});await env.DB.prepare(`update orders set pay_method='manual',pay_name=?,pay_proof=?,pay_status='submitted' where id=?`).bind(n,'/img/'+k,o.id).run();await notifyAdmins(env,'Manual payment submitted',`${OID(o)} · ${user.name} · ${o.currency} ${o.amount}. Please verify.`);return J({ok:1})}}
+ if(p=='/api/wallet')return J({balance:user.balance,tx:(await env.DB.prepare('select type,amount,note,created_at from wallet_tx where user_id=? order by id desc limit 50').bind(user.id).all()).results});
+ if(p=='/api/profile'&&M=='POST'){const b=await req.json(),n=String(b.name||'').trim().slice(0,100);if(!n)return J({error:'Enter your name'},400);await env.DB.prepare('update users set name=?,phone=? where id=?').bind(n,String(b.phone||'').trim().slice(0,30),user.id).run();return J({ok:1})}
  if(p=='/api/upload'){if(!isR&&!isA)return J({error:'Forbidden'},403);const f=(await req.formData()).get('file');if(!f||!/^image\/(png|jpe?g|webp|gif)$/.test(f.type)||f.size>5e6)return J({error:'Image only, max 5MB'},400);const k=crypto.randomUUID();await env.R2.put(k,f.stream(),{httpMetadata:{contentType:f.type}});return J({url:'/img/'+k})}
- if(p=='/api/reseller/profile'&&M=='POST'&&isR){const b=await req.json();await env.DB.prepare('update users set whatsapp=? where id=?').bind(String(b.whatsapp||'').replace(/\D/g,'').slice(0,20),user.id).run();return J({ok:1})}
+ if(p=='/api/reseller/info'&&isR)return J({fee:+(await cfg(env,'reseller_fee_usd'))||10,until:user.reseller_until,balance:user.balance});
+ if(p=='/api/reseller/subscribe'&&M=='POST'&&isR){const b=await req.json(),fee=+(await cfg(env,'reseller_fee_usd'))||10,rt=await rate(b.currency);
+  if(b.method=='wallet'){const r=await env.DB.prepare('update users set balance=balance-? where id=? and balance>=?').bind(fee,user.id,fee).run();if(!r.meta.changes)return J({error:'Your wallet balance is not enough'},400);await env.DB.batch([env.DB.prepare('update users set reseller_until=? where id=?').bind(Math.max(Date.now(),user.reseller_until||0)+30*864e5,user.id),env.DB.prepare(`insert into wallet_tx(user_id,type,amount,note,created_at) values(?,'subscription',?,'Reseller subscription (30 days)',?)`).bind(user.id,-fee,Date.now())]);return J({ok:1})}
+  const o=await env.DB.prepare(`insert into orders(user_id,kind,total,usd,amount,currency,status,tx_ref,created_at) values(?,'subscription',?,?,?,?,'pending',?,?)`).bind(user.id,fee,fee,Math.round(fee*rt.rate*100)/100,rt.currency,'MBC-'+crypto.randomUUID(),Date.now()).run();return J({id:o.meta.last_row_id})}
  m=p.match(/^\/api\/reseller\/products(?:\/(\d+))?$/);
  if(m&&isR){
   if(M=='GET')return J((await env.DB.prepare('select * from products where owner_id=? order by id desc').bind(user.id).all()).results);
   if(M=='DELETE'){await env.DB.prepare('delete from products where id=? and owner_id=?').bind(m[1],user.id).run();return J({ok:1})}
   const b=await req.json(),name=String(b.name||'').trim().slice(0,150),price=+b.price,img=s=>String(s||'').split('\n').map(x=>x.trim()).filter(x=>x.startsWith('/img/'));
   if(!name||!(price>0))return J({error:'Name and price are required'},400);
-  const v=[name,String(b.description||'').slice(0,3000),price,+b.category_id||null,Math.max(0,+b.stock|0),String(b.sku||'').slice(0,60),img(b.image)[0]||null,img(b.images).join('\n')];
-  if(+b.id)await env.DB.prepare('update products set name=?,description=?,price=?,category_id=?,stock=?,sku=?,image=?,images=? where id=? and owner_id=?').bind(...v,+b.id,user.id).run();
-  else await env.DB.prepare(`insert into products(name,description,price,category_id,stock,sku,image,images,owner_id,vendor,status,created_at) values(?,?,?,?,?,?,?,?,?,?,'published',?)`).bind(...v,user.id,user.name,Date.now()).run();
+  const aid=+b.app_id||null,v=[name,String(b.description||'').slice(0,3000),price,+b.category_id||null,Math.max(0,+b.stock|0),String(b.sku||'').slice(0,60),img(b.image)[0]||null,img(b.images).join('\n'),aid,aid?(+b.coins|0)||null:null,aid?'coin':(b.ptype=='service'?'service':'physical')];
+  if(+b.id)await env.DB.prepare('update products set name=?,description=?,price=?,category_id=?,stock=?,sku=?,image=?,images=?,app_id=?,coins=?,ptype=? where id=? and owner_id=?').bind(...v,+b.id,user.id).run();
+  else await env.DB.prepare(`insert into products(name,description,price,category_id,stock,sku,image,images,app_id,coins,ptype,owner_id,vendor,status,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,'published',?)`).bind(...v,user.id,user.name,Date.now()).run();
   return J({ok:1})}
- if(p=='/api/seller/orders'&&M=='GET'&&isR)return J((await env.DB.prepare(`select o.id,o.total,o.currency,o.status,o.address,u.name cname,u.phone cphone,(select group_concat(name||' x'||qty,', ') from order_items where order_id=o.id) items from orders o join users u on u.id=o.user_id where o.seller_id=? order by o.id desc limit 50`).bind(user.id).all()).results);
- m=p.match(/^\/api\/seller\/orders\/(\d+)\/sold$/);
- if(m&&M=='POST'&&(isR||isA)){const o=await env.DB.prepare(`select id from orders where id=? and status in ('pending','awaiting') and (seller_id=? or ?)`).bind(m[1],user.id,isA?1:0).first();if(!o)return J({error:'Order not found'},404);
-  await env.DB.batch([env.DB.prepare(`update orders set status='paid' where id=?`).bind(o.id),env.DB.prepare(STK).bind(o.id)]);await log(env,user,'sold','order:'+o.id);return J({ok:1})}
+ if(p=='/api/seller/orders'&&M=='GET'&&isR)return J((await env.DB.prepare(`select distinct o.id,o.usd,o.status,o.created_at,u.name cname,(select group_concat(x.name||' x'||x.qty,', ') from order_items x where x.order_id=o.id) items from orders o join order_items oi on oi.order_id=o.id join products p on p.id=oi.product_id join users u on u.id=o.user_id where p.owner_id=? and o.kind='order' order by o.id desc limit 50`).bind(user.id).all()).results);
  return J({error:'Not found'},404)
  }catch(e){console.error(e);if(/no such (table|column)/i.test(String(e.message))){try{await init(env,!/no such table: (users|categories|products)/i.test(String(e.message)));return J({error:'Setting up database, please refresh'},503)}catch(x){console.error(x)}}return J({error:'Server error',hint:String(e&&e.message||e).slice(0,160)},500)}}};
